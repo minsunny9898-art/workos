@@ -350,6 +350,7 @@ button {
   line-height: 1.3;
   letter-spacing: -0.025em;
   color: var(--ink-primary);
+  word-break: keep-all;
 }
 
 .editorial-lead {
@@ -357,6 +358,7 @@ button {
   font-size: 0.96rem;
   color: var(--ink-secondary);
   max-width: 64ch;
+  word-break: keep-all;
 }
 
 /* Tactile Surfaces & Cards */

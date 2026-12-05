@@ -35,6 +35,11 @@ import {
   WorkOSSettings,
   WorkTask,
 } from '@/lib/types';
+import {
+  buildClientFallbackMorning,
+  buildClientFallbackOrchestration,
+  buildClientFallbackWeekly,
+} from '@/lib/client-fallback';
 import { TaskCard } from './TaskCard';
 
 type NavTab = 'today' | 'inbox' | 'agents' | 'approvals' | 'reports' | 'settings';
@@ -153,30 +158,48 @@ export function WorkOSApp() {
     if (!raw || delegating) return;
 
     setDelegating(true);
+    const startedAt = Date.now();
     try {
-      const res = await fetch('/api/orchestrate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rawInput: raw,
-          userName: settings.userName,
-          currentFocusCount: focusTasks.length,
-          dailyFocusLimit: settings.dailyFocusLimit,
-          provider: settings.provider,
-          googleModel: settings.googleModel,
-          anthropicModel: settings.anthropicModel,
-          clientGoogleKey: settings.customGoogleKey,
-          clientAnthropicKey: settings.customAnthropicKey,
-        }),
-      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let orc: any = null;
+      let meta = {
+        provider: 'intelligent-local' as AgentRunRecord['provider'],
+        model: 'calm-local-orchestrator',
+        durationMs: 180,
+      };
 
-      const data = await res.json();
-      if (!res.ok || !data.result) {
-        throw new Error(data.error || '배정에 실패했습니다.');
+      try {
+        const res = await fetch('/api/orchestrate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rawInput: raw,
+            userName: settings.userName,
+            currentFocusCount: focusTasks.length,
+            dailyFocusLimit: settings.dailyFocusLimit,
+            provider: settings.provider,
+            googleModel: settings.googleModel,
+            anthropicModel: settings.anthropicModel,
+            clientGoogleKey: settings.customGoogleKey,
+            clientAnthropicKey: settings.customAnthropicKey,
+          }),
+        });
+        const text = await res.text();
+        const data = JSON.parse(text);
+        if (res.ok && data?.result) {
+          orc = data.result;
+          meta = data.meta || meta;
+        }
+      } catch {
+        // Gracefully use built-in calm local orchestrator when network/proxy intercepts POST
+      }
+
+      if (!orc) {
+        orc = buildClientFallbackOrchestration(raw);
+        meta.durationMs = Date.now() - startedAt;
       }
 
       const now = new Date().toISOString();
-      const orc = data.result;
       const taskId = `task-${Date.now()}`;
       const canFocus =
         orc.priority === 'calm-focus' && focusTasks.length < (settings.dailyFocusLimit || 3);
@@ -208,20 +231,20 @@ export function WorkOSApp() {
         id: `run-chief-${Date.now()}`,
         taskId,
         agentId: 'chief',
-        provider: data.meta.provider,
-        model: data.meta.model,
+        provider: meta.provider,
+        model: meta.model,
         action: '업무 분석 및 전문 비서 자동 배정',
         summary: orc.supervisorRationale,
         timestamp: now,
-        durationMs: data.meta.durationMs,
+        durationMs: meta.durationMs,
       };
 
       const specialistRun: AgentRunRecord = {
         id: `run-spec-${Date.now() + 1}`,
         taskId,
         agentId: orc.assignedAgent,
-        provider: data.meta.provider,
-        model: data.meta.model,
+        provider: meta.provider,
+        model: meta.model,
         action: orc.deliverable.requiresApproval ? '초안 작성 및 승인 요청' : '실행 계획 수립 완료',
         summary: `${orc.deliverable.title} 작성을 마쳤습니다.`,
         timestamp: now,
@@ -327,33 +350,49 @@ export function WorkOSApp() {
     const target = tasks.find((t) => t.id === taskId);
     if (!target) return;
 
-    const res = await fetch('/api/orchestrate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        rawInput: target.rawInput,
-        revisionNote: note,
-        existingDeliverable: target.deliverable?.content,
-        userName: settings.userName,
-        provider: settings.provider,
-        googleModel: settings.googleModel,
-        anthropicModel: settings.anthropicModel,
-        clientGoogleKey: settings.customGoogleKey,
-        clientAnthropicKey: settings.customAnthropicKey,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok || !data.result) {
-      showToast('수정 초안을 불러오지 못했습니다.');
-      return;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let orc: any = null;
+    let meta = {
+      provider: 'intelligent-local' as AgentRunRecord['provider'],
+      model: 'calm-local-orchestrator',
+    };
+
+    try {
+      const res = await fetch('/api/orchestrate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawInput: target.rawInput,
+          revisionNote: note,
+          existingDeliverable: target.deliverable?.content,
+          userName: settings.userName,
+          provider: settings.provider,
+          googleModel: settings.googleModel,
+          anthropicModel: settings.anthropicModel,
+          clientGoogleKey: settings.customGoogleKey,
+          clientAnthropicKey: settings.customAnthropicKey,
+        }),
+      });
+      const text = await res.text();
+      const data = JSON.parse(text);
+      if (res.ok && data?.result) {
+        orc = data.result;
+        meta = data.meta || meta;
+      }
+    } catch {
+      // Fallback cleanly
+    }
+
+    if (!orc) {
+      orc = buildClientFallbackOrchestration(target.rawInput, note);
     }
 
     const now = new Date().toISOString();
     const updated: WorkTask = {
       ...target,
-      summary: data.result.summary,
+      summary: orc.summary,
       deliverable: {
-        ...data.result.deliverable,
+        ...orc.deliverable,
         revisionNote: note,
       },
       status: 'awaiting_approval',
@@ -364,8 +403,8 @@ export function WorkOSApp() {
       id: `run-rev-${Date.now()}`,
       taskId,
       agentId: target.assignedAgent,
-      provider: data.meta.provider,
-      model: data.meta.model,
+      provider: meta.provider,
+      model: meta.model,
       action: '피드백 반영 재작성 완료',
       summary: `수정 요청("${note}")을 반영해 초안을 업데이트했습니다.`,
       timestamp: now,
@@ -387,31 +426,44 @@ export function WorkOSApp() {
   async function handleRefreshMorningBriefing() {
     setRefreshingBriefing(true);
     try {
-      const res = await fetch('/api/briefing', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'morning',
-          tasks,
-          userName: settings.userName,
-          provider: settings.provider,
-          googleModel: settings.googleModel,
-          anthropicModel: settings.anthropicModel,
-          clientGoogleKey: settings.customGoogleKey,
-          clientAnthropicKey: settings.customAnthropicKey,
-        }),
-      });
-      const data = await res.json();
-      if (data.briefing) {
-        const nextBriefing: MorningBriefing = {
-          dateKey: new Date().toISOString().slice(0, 10),
-          ...data.briefing,
-          updatedAt: new Date().toISOString(),
-        };
-        await saveBriefing(nextBriefing);
-        setBriefing(nextBriefing);
-        showToast('오늘의 아침 브리핑을 새로 정돈했습니다.');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let briefingPayload: any = null;
+      try {
+        const res = await fetch('/api/briefing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'morning',
+            tasks,
+            userName: settings.userName,
+            provider: settings.provider,
+            googleModel: settings.googleModel,
+            anthropicModel: settings.anthropicModel,
+            clientGoogleKey: settings.customGoogleKey,
+            clientAnthropicKey: settings.customAnthropicKey,
+          }),
+        });
+        const text = await res.text();
+        const data = JSON.parse(text);
+        if (res.ok && data?.briefing) {
+          briefingPayload = data.briefing;
+        }
+      } catch {
+        // Clean local fallback
       }
+
+      if (!briefingPayload) {
+        briefingPayload = buildClientFallbackMorning(tasks, settings.userName);
+      }
+
+      const nextBriefing: MorningBriefing = {
+        dateKey: new Date().toISOString().slice(0, 10),
+        ...briefingPayload,
+        updatedAt: new Date().toISOString(),
+      };
+      await saveBriefing(nextBriefing);
+      setBriefing(nextBriefing);
+      showToast('오늘의 아침 브리핑을 새로 정돈했습니다.');
     } finally {
       setRefreshingBriefing(false);
     }
@@ -420,45 +472,58 @@ export function WorkOSApp() {
   async function handleGenerateWeeklyReport() {
     setGeneratingWeekly(true);
     try {
-      const res = await fetch('/api/briefing', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'weekly',
-          tasks,
-          userName: settings.userName,
-          provider: settings.provider,
-          googleModel: settings.googleModel,
-          anthropicModel: settings.anthropicModel,
-          clientGoogleKey: settings.customGoogleKey,
-          clientAnthropicKey: settings.customAnthropicKey,
-        }),
-      });
-      const data = await res.json();
-      if (data.weekly) {
-        const agentHighlights = SPECIALIST_LIST.map((ag) => {
-          const agentId = ag.id as Exclude<AgentId, 'chief'>;
-          const count = tasks.filter((t) => t.assignedAgent === agentId).length;
-          return {
-            agentId,
-            count,
-            note: `${ag.koreanTitle} ${count}건 분담`,
-          };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let weeklyPayload: any = null;
+      try {
+        const res = await fetch('/api/briefing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'weekly',
+            tasks,
+            userName: settings.userName,
+            provider: settings.provider,
+            googleModel: settings.googleModel,
+            anthropicModel: settings.anthropicModel,
+            clientGoogleKey: settings.customGoogleKey,
+            clientAnthropicKey: settings.customAnthropicKey,
+          }),
         });
-
-        const report: WeeklyReportData = {
-          weekLabel: `${new Date().getMonth() + 1}월 주간 차분함 리포트`,
-          calmScore: data.weekly.calmScore,
-          summary: data.weekly.summary,
-          wins: data.weekly.wins,
-          agentHighlights,
-          nextWeekGentleGoal: data.weekly.nextWeekGentleGoal,
-          generatedAt: new Date().toISOString(),
-        };
-        await saveWeeklyReport(report);
-        setWeeklyReport(report);
-        showToast('리포트 비서 지안이 주간 회고 리포트를 작성했습니다.');
+        const text = await res.text();
+        const data = JSON.parse(text);
+        if (res.ok && data?.weekly) {
+          weeklyPayload = data.weekly;
+        }
+      } catch {
+        // Clean local fallback
       }
+
+      if (!weeklyPayload) {
+        weeklyPayload = buildClientFallbackWeekly(tasks);
+      }
+
+      const agentHighlights = SPECIALIST_LIST.map((ag) => {
+        const agentId = ag.id as Exclude<AgentId, 'chief'>;
+        const count = tasks.filter((t) => t.assignedAgent === agentId).length;
+        return {
+          agentId,
+          count,
+          note: `${ag.koreanTitle} ${count}건 분담`,
+        };
+      });
+
+      const report: WeeklyReportData = {
+        weekLabel: `${new Date().getMonth() + 1}월 주간 차분함 리포트`,
+        calmScore: weeklyPayload.calmScore,
+        summary: weeklyPayload.summary,
+        wins: weeklyPayload.wins,
+        agentHighlights,
+        nextWeekGentleGoal: weeklyPayload.nextWeekGentleGoal,
+        generatedAt: new Date().toISOString(),
+      };
+      await saveWeeklyReport(report);
+      setWeeklyReport(report);
+      showToast('리포트 비서 지안이 주간 회고 리포트를 작성했습니다.');
     } finally {
       setGeneratingWeekly(false);
     }
